@@ -6,8 +6,8 @@ r"""
     单手张开 → 向左划        下一页（→）
     单手张开 → 向右划        上一页（←）
     双手各伸食指+拇指稳住 1s  屏幕上出现青色取景框，识别框内文字 → AI 解读面板
-    握拳（面板开着）          关闭面板
-    握拳（面板关着）          退出放映（Esc）；2.5 秒内再抓一次 → 回到桌面
+    先张掌再握拳约 0.2 秒（面板开着）  关闭面板
+    先张掌再握拳约 0.2 秒（面板关着）  退出放映（Esc）；2.5 秒内张手再握 → 回到桌面
 
 为什么这样分派：
     握拳在"翻页"和"解读"两个场景里都被人当成本能动作，所以按上下文分派——
@@ -117,7 +117,7 @@ SLIDE_LOCK = 0.6         # 双手出现后多久内暂停翻页判定，防止�
 # 关键：挥手之后手会"回位"，而回位和"故意往反方向滑"在几何上完全是同一个动作
 # （实测录屏：左挥后 0.1s 手就往回走，回位位移 0.13 > 阈值 0.10），只能靠时序区分。
 # 两道闸：
-#   1) 回撤复位：同方向要再翻一页，手必须先往回撤 RESET_DIST——否则一次长挥会连发好几页。
+#   1) 回撤复位：同方向要再翻一页，手必须先回撤到触发时确定的位移门槛。
 #   2) 反向锁定：翻页后反向滑动先吞掉（它几乎必然是手在回位），
 #      直到手真正停够 FLIP_PAUSE 秒才解禁——所以"想翻回上一页"＝停一下再反着挥。
 # 这样"连挥两次"＝挥、回位（被吞）、挥，正好两次翻页，中间不需要刻意停顿。
@@ -154,7 +154,11 @@ except ValueError:
 
 INDEX_RATIO = 1.10       # 食指伸出判定：指尖-手腕 / 食指根-手腕 距离比
 FIST_MAX_RATIO = 0.95    # 四指比值全部小于此值才算握拳（实测真握拳 0.63~0.83）
-FIST_CONFIRM = 5         # 握拳需连续几帧确认（防止抖动误关）
+FIST_CONFIRM = 5         # 左手缩小的原有帧数门槛
+FIST_HOLD_SEC = 0.20      # 关面板/退出的握拳确认时长
+FIST_RELEASE_SEC = 0.10   # 清楚张掌并保持这个时长，才允许新一握
+FIST_MAX_SAMPLE_GAP = 0.15  # 掉帧或主循环停顿后重新确认
+FIST_SIDE_MIN_SCORE = 0.60  # 需要区分缩小与退出时，低置信度手别不执行退出
 MIN_PALM = 0.03          # 手掌尺寸小于此值视为噪点，本帧丢弃
 
 # ===== 左右手分工 =====
@@ -211,6 +215,7 @@ LOST_GRACE = 0.0         # 手真的离开画面后，回来多久内不判动�
                          # 实测：开着它会吞掉正常的连续挥动（录屏重放从 4 次掉到 2 次），
                          # 而回位问题由 POST_ACTION_GUARD + 终点速度已经解决，所以默认关。
 LOST_MIN_GAP = 0.10      # 只有离开超过这么久才算"缩手"（检测闪断一帧不算）
+SWIPE_MAX_SAMPLE_GAP = 0.15  # 重新取样后不把停顿前后的点拼成一次滑动
 POST_ACTION_GUARD = 0.28 # 动作后这段时间内，反向动作直接吞掉
                          # （必须覆盖「挥完立刻缩手」那段，实测约 0.2~0.25s）
 ENDPOINT_SPEED = 2.5     # 终点速度超过此值且净位移不足 → 判为"正在回位"
@@ -972,7 +977,7 @@ class SlideTracker:
     挥手之后手一定会"回位"，而回位和"故意往反方向滑"在几何上完全是同一个动作
     （实测：左挥后 0.1s 手就往回走，回位位移 0.13 > 阈值 0.10）。只能靠时序区分：
 
-        1) 回撤复位——同方向要再翻一页，手必须先往回撤 RESET_DIST。
+        1) 回撤复位——同方向要再翻一页，连续两帧必须观察到足够的回撤。
            否则一次幅度大的长挥会在滑动途中连发好几次。
         2) 反向锁定——翻页后反向滑动一律吞掉（它几乎必然是手在回位），
            直到手真正停够 REVERSE_RELEASE 秒才解禁。
@@ -989,7 +994,8 @@ class SlideTracker:
         self.block_dir = ""                 # 当前被锁住的方向（回位会被吞掉）
         self.block_until = 0.0
         self.retract_ok = True              # 是否已回撤复位（同向连发的闸门）
-        self.retract_peak = None            # 上次动作后，掌心沿动作方向到过的最远位置
+        self.retract_peak = None            # 上次动作方向上的、经连续观测确认的最远位置
+        self.retract_dist = 0.0             # 触发时确定，后续手型/尺度抖动不会降低门槛
         self.ext_sign = 1                   # 上次动作的横向符号：+1 向画面右 / -1 向左
         self.last_action = -99.0
         self.lock_until = 0.0
@@ -1016,7 +1022,6 @@ class SlideTracker:
         self.buf.clear()
         self.hist.clear()
         self.armed = False
-        self.block_dir = ""
         self.lock_until = now + SLIDE_LOCK
 
     def _dwell(self, now, cx, cy, span, radius=None):
@@ -1039,8 +1044,7 @@ class SlideTracker:
         """hand 为单只手的 21 个关键点（或 None）。返回 'next' / 'prev' / ''。
 
         fast=True 表示"食指+中指连翻模式"：冷却更短，允许连续同向快速翻页。
-        回撤复位（RESET_DIST）在两种模式下都要满足——这是"一次长挥不连发好几页"
-        的唯一保障，放松了就会把一个动作识别成三个。
+        两种模式都需要回撤复位，复位距离由上一次触发时的手掌尺寸和模式决定。
         """
         if hand is None:
             self.reset(now)               # 记一个宽限期，缩手出画再入画不算新动作
@@ -1051,6 +1055,9 @@ class SlideTracker:
             self.hist.clear()
             self.why = "lock(2hands)"
             return ""
+
+        if self.hist and now - self.hist[-1][0] > SWIPE_MAX_SAMPLE_GAP:
+            self.reset(now)
 
         rs, palm = hand_ratios(hand)
         if palm < MIN_PALM:
@@ -1078,12 +1085,11 @@ class SlideTracker:
             return ""
         # 阈值按手掌尺寸归一化（普适性）
         swipe_thr = min(PALM_MAX_THR, max(PALM_MIN_THR, (SWIPE_DIST_PALM_FAST if fast else SWIPE_DIST_PALM) * palm))
-        reset_thr = min(PALM_MAX_THR * 1.2, max(PALM_MIN_THR, RESET_DIST_PALM * palm))
+        reset_thr = min(PALM_MAX_THR * 1.2, RESET_DIST_PALM * palm)
         if fast:
-            # 连翻模式放宽回撤要求：0.90 个手掌宽对快速连滑太苛刻，手退不到那么远，
-            # 第二次同向滑动就被当成没回撤吞掉（用户实测）。0.25 仍要求方向反转，
-            # 所以一次长滑（不回头）还是只算一次。
-            reset_thr = max(0.03, 0.25 * palm)
+            # 二指仍比张掌的复位位移短，但回撤至少要达到本次挥动的触发距离。
+            reset_thr = swipe_thr
+        reset_thr = max(swipe_thr, reset_thr)
         # 停稳半径：按手掌缩放，但必须封顶——放太大时"手在回程中抖一下"都会被当成停稳，
         # 反而让反向锁定失效（回归用例 ⑥ 复现过）。
         still_r = max(0.022, min(0.045, STILL_RADIUS_PALM * palm))
@@ -1106,6 +1112,7 @@ class SlideTracker:
         cy = (hand[0].y + hand[9].y) / 2.0
 
         # ---------- 1) 缓存最近 SPEED_WIN 秒的轨迹 ----------
+        previous_x = self.hist[-1][1] if self.hist else None
         self.hist.append((now, cx, cy))
         while len(self.hist) > 4 and now - self.hist[0][0] > SPEED_WIN:
             self.hist.popleft()
@@ -1133,17 +1140,19 @@ class SlideTracker:
         # 注意：守卫窗口内不许解除反向锁定。挥手后的"回位"常常是一个 V 形轨迹，
         # 中点附近会在 0.2 秒里一直待在小圈内 → 被误判成"停稳" → 锁定被解开 →
         # 回程立刻被当成一次反向翻页。守卫期内直接不给解。
-        if now >= self.post_action_guard and self._dwell(now, cx, cy, REVERSE_RELEASE, still_r):
+        if (self.block_dir and now >= self.post_action_guard
+                and self._dwell(now, cx, cy, REVERSE_RELEASE, still_r)):
             self.block_dir = ""           # 手停够了，允许往回翻
+            self.buf.clear()             # 反向动作从解除锁定后重新累计
         if self.block_dir and now > self.block_until:
             self.block_dir = ""           # 保险丝：锁定不会无限期
 
         # ---------- 4) 回撤复位跟踪：手是否已从上次动作的终点往回撤过 ----------
-        if self.retract_peak is not None and not self.retract_ok:
-            if (cx - self.retract_peak) * self.ext_sign > 0:
-                self.retract_peak = cx                      # 还在往同方向推进，更新最远点
-            elif (self.retract_peak - cx) * self.ext_sign >= RESET_DIST:
-                self.retract_ok = True                      # 回撤到位，可以再同向翻一页
+        if not self.retract_ok and previous_x is not None:
+            current, previous = cx * self.ext_sign, previous_x * self.ext_sign
+            self.retract_peak = max(self.retract_peak, min(current, previous))
+            if self.retract_peak - max(current, previous) >= self.retract_dist:
+                self.retract_ok = True
 
         if not self.armed or len(self.buf) < 4:
             self.why = "arming"
@@ -1158,8 +1167,11 @@ class SlideTracker:
         span_x = max(xs) - min(xs)
         span_y = max(ys) - min(ys)
         # 必须是一次明显的横向挥动；纯竖直的抬手不算
-        if span_x < swipe_thr:
-            self.why = "short%.2f" % span_x
+        # 用次极值确认两端，拒绝单帧关键点跳变产生的位移。
+        ordered_x = sorted(xs)
+        confirmed_span = ordered_x[-2] - ordered_x[1]
+        if confirmed_span < swipe_thr:
+            self.why = "short%.2f" % confirmed_span
             return ""
         if span_y > span_x * SWIPE_MAX_TILT:
             self.why = "tilt%.1f" % (span_y / max(1e-6, span_x))
@@ -1195,12 +1207,7 @@ class SlideTracker:
 
         # ---------- 5) 反向锁定：吞掉手回位那一下 ----------
         if self.block_dir and act == self.block_dir:
-            # 注意：这里不能无条件 retract_ok=True。挥手尾部"抖一下再往前推"也会被
-            # 判成反向，若无条件放行，同一个动作会在 0.4 秒后再翻一页（实测录屏就有）。
-            # 只有真的退回到 retract_peak 之内 RESET_DIST，才算复位完成。
-            if self.retract_peak is not None and \
-                    (self.retract_peak - cx) * self.ext_sign >= reset_thr:
-                self.retract_ok = True
+            # 回撤复位统一由前面的连续观测判定，反向候选本身不能解锁。
             self.buf.clear()              # 当作没发生，清轨迹，手继续回位也不会连发
             self.why = "return-swallowed"
             return ""
@@ -1217,7 +1224,8 @@ class SlideTracker:
         self.block_dir = "prev" if act == "next" else "next"
         self.block_until = now + RETURN_TTL
         self.ext_sign = 1 if go_right else -1
-        self.retract_peak = cx
+        self.retract_peak = min(cx * self.ext_sign, previous_x * self.ext_sign)
+        self.retract_dist = reset_thr
         self.retract_ok = False
         self.post_action_guard = now + POST_ACTION_GUARD
         self.why = "FIRE"
@@ -1328,6 +1336,67 @@ def is_fist(hand):
         return False
     rs, palm = hand_ratios(hand)
     return palm >= MIN_PALM and max(rs) < FIST_MAX_RATIO
+
+
+class FistTracker:
+    """明确张手后才接受新的一握，短暂未检测到手会取消连握。"""
+
+    def __init__(self):
+        self.interrupt()
+
+    def interrupt(self):
+        self.last_sample = None
+        self.last_exit = None
+        self.pose_since = None
+        self.pose = None
+        self.armed = False
+
+    def note_exit(self, now):
+        """只有成功发送退出键后，才开始等待第二次握拳。"""
+        self.last_exit = now
+
+    def update(self, hand, now, *, panel_open, allow_exit):
+        if hand is None or not (panel_open or allow_exit):
+            self.interrupt()
+            return ""
+        ratios, palm = hand_ratios(hand)
+        if palm < MIN_PALM:
+            self.interrupt()
+            return ""
+        if self.last_sample is not None and now - self.last_sample > FIST_MAX_SAMPLE_GAP:
+            self.interrupt()
+        self.last_sample = now
+
+        if panel_open or (self.last_exit is not None and now - self.last_exit > FIST_RESET):
+            self.last_exit = None
+
+        if max(ratios) < FIST_MAX_RATIO:
+            pose = "fist"
+        elif sum(ratio > OPEN_RATIO for ratio in ratios) >= MIN_OPEN_FINGERS:
+            pose = "released"
+        else:
+            pose = None
+        if pose != self.pose:
+            self.pose = pose
+            self.pose_since = now
+        if pose is None:
+            return ""
+
+        held = now - self.pose_since
+        if pose == "released":
+            if held >= FIST_RELEASE_SEC:
+                self.armed = True
+            return ""
+        if not self.armed or held < FIST_HOLD_SEC:
+            return ""
+
+        self.armed = False
+        if panel_open:
+            return "close"
+        if self.last_exit is not None:
+            self.last_exit = None
+            return "desktop"
+        return "exit"
 
 
 def is_open_palm(hand):
@@ -1467,13 +1536,12 @@ def main():
     print("屏幕尺寸 %dx%d" % (SW, SH))
     tracker = FrameTracker()
     slide = SlideTracker()
+    fists = FistTracker()
     restore = RestoreTracker()     # 右手张开静止 → 叫回刚关掉的面板
     lzoom = RestoreTracker()       # 左手张开静止 → 放大（复用同一套"张开+静止"判定）
     lstate = {"fist": 0, "last": -99.0, "open_latch": False}
     jobs = queue.Queue()          # OCR 线程 → 主线程 的结果通道
-    state = {"busy": False, "panel": None, "fist": 0, "last_fire": -99.0,
-             "fist_used": False,          # 一次握拳只算一次，必须重新张开才解锁
-             "grab_count": 0, "last_grab": -99.0,
+    state = {"busy": False, "panel": None, "last_fire": -99.0,
              "panel_box": None,           # 当前面板对应的屏幕框（复原时要原样画回去）
              "closed_panel": None,        # 刚被握拳关掉的面板 {"box":…, "info":…}
              "closed_at": -99.0,
@@ -1515,8 +1583,8 @@ def main():
     print("          食指+中指（其余收拢）划 = 连翻模式，冷却更短，可连续同向翻")
     print("          反向要等手停 0.2 秒：挥手后的自然回位仍会被吞掉")
     print("          方向反了就改 SWIPE_LEFT_IS_NEXT，或设 HAND_OCR_SWIPE_FLIP=1")
-    print("  【右手·握拳】面板开着 → 关面板；面板关着 → 退出放映（Esc）")
-    print("          2.5 秒内再抓一次 → 回到桌面")
+    print("  【握拳】先张开手掌，再握约 0.2 秒：关闭面板或退出放映（Esc）")
+    print("          退出后 2.5 秒内，明确张手再握拳 → 回到桌面")
     print("  【右手·复原】关掉面板后 6 秒内，张开手掌停住 %.1f 秒 → 原样叫回来"
           % RESTORE_DWELL)
     print("  【左手·缩放】握拳 = 缩小页面（Ctrl+-）；张开手掌停住 = 放大（Ctrl+=）")
@@ -1532,15 +1600,18 @@ def main():
     print("  按键只发给前台窗口：启动后 %.0f 秒内点一下 PPT 放映画面" % ARM_DELAY)
     print("=" * 62)
 
-    t0 = time.time()
+    t0 = time.monotonic()
     last_ts = 0
     fail = 0
-    arm_at = time.time() + ARM_DELAY
+    arm_at = t0 + ARM_DELAY
 
     try:
         while True:
             ok, frame = cap.read()
+            now = time.monotonic()
             if not ok:
+                slide.reset(now)
+                fists.interrupt()
                 fail += 1
                 if fail > 60:
                     print("连续读不到摄像头画面，退出。")
@@ -1550,7 +1621,6 @@ def main():
             fail = 0
             frame = cv2.flip(frame, 1)          # 镜像：手往右移，框也往右移
             h, w = frame.shape[:2]
-            now = time.time()
 
             ts = int((now - t0) * 1000)
             if ts <= last_ts:
@@ -1560,17 +1630,18 @@ def main():
                 mp.Image(image_format=mp.ImageFormat.SRGB,
                          data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), ts)
             # 关键点 + 左右手标签一起过滤，保证 hands[i] 与 sides[i] 一一对应
-            hands, sides = [], []
-            for i, hd in enumerate(res.hand_landmarks or []):
+            detected_hands = res.hand_landmarks or []
+            handedness = res.handedness or []
+            hands, sides, model_sides = [], [], []
+            for i, hd in enumerate(detected_hands):
                 if hand_ratios(hd)[1] < MIN_PALM:
                     continue
                 hands.append(hd)
-                nm = ""
-                try:
-                    nm = res.handedness[i][0].category_name
-                except Exception:
-                    pass
-                sides.append(norm_side(nm, hd))
+                tags = handedness[i] if i < len(handedness) else []
+                tag = tags[0] if tags else None
+                name = tag.category_name if tag else ""
+                sides.append(norm_side(name, hd))
+                model_sides.append(norm_side(name) if tag and tag.score >= FIST_SIDE_MIN_SCORE else "")
             n_hand = len(hands)
             rh = hands[sides.index("R")] if "R" in sides else None      # 右手：翻页/关/复原
             lh = hands[sides.index("L")] if "L" in sides else None      # 左手：缩小/放大
@@ -1583,9 +1654,10 @@ def main():
             fb = tracker.update(box, now)
             box_px = box_to_screen(tracker.box, SW, SH) if tracker.box else None
 
-            # ---------- 单手滑动翻页（只认右手）----------
+            # ---------- 单手滑动翻页 ----------
+            paged = False
             # 双手在场时不判翻页：否则框选过程中手臂一横移就会误翻页
-            if n_hand >= 2:
+            if len(detected_hands) >= 2:
                 slide.lock(now)
             elif n_hand == 1 and (ANY_HAND_PAGING or rh is not None):
                 # 五指张开 = 单次翻页；食指+中指 = 连翻（冷却更短，可连续同向翻）
@@ -1601,6 +1673,7 @@ def main():
                         state["panel"] = None
                     target = "right" if act == "next" else "left"
                     press_key(target)
+                    paged = True
                     state["status"] = "PAGE: " + act.upper()
                     state["status_t"] = now
                     print("[SLIDE] %s -> press %s%s" % (
@@ -1609,53 +1682,39 @@ def main():
             else:
                 slide.reset(now)
 
-            # ---------- 右手握拳：面板开着就关面板，否则退出放映 ----------
-            # 双手同时握拳不参与，避免取景时两手一起收被当成"抓取"
-            # 左手握拳 = 缩小页面，不能落到 关闭/退放映 分支里
-            left_fist = (ENABLE_LEFT_ZOOM and n_hand == 1 and lh is not None
-                         and is_fist(lh))
-            fist_hand = (hands[0] if (ANY_HAND_PAGING and n_hand == 1) else rh)
-            fist_now = (fist_hand is not None) and (n_hand == 1 or lh is None) \
-                and not left_fist and is_fist(fist_hand)
-            if fist_now:
-                if not state["fist_used"]:
-                    state["fist"] += 1
-                    if state["fist"] >= FIST_CONFIRM:
-                        state["fist_used"] = True
-                        if state["panel"]:
-                            # 记住这块面板，等下"张开手掌静止"可以原样叫回来
-                            state["closed_panel"] = {"box": state["panel_box"],
-                                                     "info": state["panel"]}
-                            state["closed_at"] = now
-                            state["fist_lock"] = now + FIST_LOCK_AFTER_CLOSE
-                            overlay.hide_panel()
-                            state["panel"] = None
-                            state["status"] = "PANEL CLOSED"
-                            state["status_t"] = now
-                            if ENABLE_RESTORE:
-                                print("[FIST] 面板已关闭，%d 秒内张开手掌静止可复原"
-                                      % int(RESTORE_WINDOW))
-                            beep(520, 60)
-                        elif ENABLE_EXIT_PPT and now >= arm_at \
-                                and now >= state["fist_lock"]:
-                            if now - state["last_grab"] <= FIST_RESET:
-                                state["grab_count"] += 1
-                            else:
-                                state["grab_count"] = 1
-                            state["last_grab"] = now
-                            if state["grab_count"] >= 2:
-                                press_hotkey("win", "d")
-                                state["grab_count"] = 0
-                                state["status"] = "GRAB x2 -> SHOW DESKTOP"
-                            else:
-                                press_key("esc")
-                                state["status"] = "GRAB -> EXIT SLIDESHOW"
-                            state["status_t"] = now
-                            print("[FIST] %s" % state["status"])
-                            beep(660, 80)
-            else:
-                state["fist"] = 0
-                state["fist_used"] = False      # 松手后解锁，下次握拳才有效
+            # ---------- 单手握拳：收面板 / 退出放映 / 连握回桌面 ----------
+            fist_hand = None
+            if len(detected_hands) == n_hand == 1 and (ANY_HAND_PAGING or rh is not None):
+                if not (ENABLE_LEFT_ZOOM and lh is not None):
+                    fist_hand = hands[0]
+            # 启用左右手分工时，只有模型与当前手别一致才允许发送系统快捷键。
+            exit_hand_ok = ((ANY_HAND_PAGING and not ENABLE_LEFT_ZOOM)
+                            or (sides == ["R"] and model_sides == ["R"]))
+            fist_action = fists.update(
+                fist_hand, now, panel_open=bool(state["panel"]),
+                allow_exit=(ENABLE_EXIT_PPT and exit_hand_ok and not state["busy"] and not paged
+                            and now >= arm_at and now >= state["fist_lock"]),
+            )
+            if fist_action == "close":
+                state["closed_panel"] = {"box": state["panel_box"], "info": state["panel"]}
+                state["closed_at"] = now
+                state["fist_lock"] = now + FIST_LOCK_AFTER_CLOSE
+                overlay.hide_panel()
+                state["panel"] = None
+                state["status"] = "PANEL CLOSED"
+                state["status_t"] = now
+                if ENABLE_RESTORE:
+                    print("[FIST] 面板已关闭，%d 秒内张开手掌静止可复原" % int(RESTORE_WINDOW))
+                beep(520, 60)
+            elif fist_action == "exit" and press_key("esc"):
+                fists.note_exit(now)
+                state["status"], state["status_t"] = "GRAB -> EXIT SLIDESHOW", now
+                print("[FIST] %s" % state["status"])
+                beep(660, 80)
+            elif fist_action == "desktop" and press_hotkey("win", "d"):
+                state["status"], state["status_t"] = "GRAB x2 -> SHOW DESKTOP", now
+                print("[FIST] %s" % state["status"])
+                beep(660, 80)
 
             # ---------- 右手复原：五指张开+静止 → 把刚关掉的面板原样叫回来 ----------
             # 只在"刚关掉面板 RESTORE_WINDOW 秒内、当前没有面板"时有效；
